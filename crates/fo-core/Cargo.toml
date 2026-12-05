@@ -9,11 +9,15 @@ repository.workspace = true
 description = "Sparse-spectral textual overlap and approximate alignment core"
 
 [features]
-default = []
+default = ["parallel"]
+# Rayon-backed batch search. Without it, `Index::search_batch` runs on the
+# calling thread and refuses requests for more than one worker; callers that
+# own their threads can still run `Index::search` from their own workers.
+parallel = ["dep:rayon"]
 frankenscipy = ["dep:fsci-fft"]
 
 [dependencies]
-rayon.workspace = true
+rayon = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

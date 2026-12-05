@@ -239,6 +239,8 @@ cargo run --release -p fo-cli --bin fo-segment -- compact corpus.fosegments
 
 One resident immutable index can serve parallel specimens. Growing corpora can append immutable segments, apply tombstones, and compact later.
 
+`fo-core`'s batch search uses Rayon through its default `parallel` feature. A library consumer that runs all work on its own threads can depend on `fo-core` with `default-features = false`: Rayon is then not linked, `Index::search_batch` runs on the calling thread with the same results and ordering (and refuses `threads` above 1), and the caller can drive `Index::search` from its own workers.
+
 ### Dense categorical correlation
 
 Below the configured crossover, dense scan computes exact positional equality. Above it, the optional FrankenSciPy path uses unit-circle phase embeddings and FFT correlation.

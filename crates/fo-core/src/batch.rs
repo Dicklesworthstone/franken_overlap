@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
+#[cfg(feature = "parallel")]
 use rayon::ThreadPoolBuilder;
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +16,9 @@ pub struct BatchQuery {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchSearchOptions {
-    /// Zero uses Rayon's configured global worker count.
+    /// Zero uses Rayon's configured global worker count. Without the `parallel`
+    /// feature the batch runs on the calling thread, so only zero and one are
+    /// accepted.
     pub threads: usize,
     pub maximum_queries: usize,
     pub maximum_total_specimen_bytes: usize,
@@ -40,6 +44,14 @@ impl BatchSearchOptions {
             return Err(FoError::InvalidConfig(
                 "batch threads must not exceed 4096".to_owned(),
             ));
+        }
+        #[cfg(not(feature = "parallel"))]
+        if self.threads > 1 {
+            return Err(FoError::InvalidConfig(format!(
+                "batch threads {} requires fo-core's `parallel` feature; \
+                 without it batches run on the calling thread (use 0 or 1)",
+                self.threads
+            )));
         }
         if self.maximum_queries == 0 || self.maximum_total_specimen_bytes == 0 {
             return Err(FoError::InvalidConfig(
@@ -77,7 +89,11 @@ struct QueryOutcome {
 }
 
 impl Index {
-    /// Search many specimens in parallel while preserving input order.
+    /// Search many specimens while preserving input order.
+    ///
+    /// With the default `parallel` feature the unique specimens are searched on
+    /// Rayon workers; without it they are searched one after another on the
+    /// calling thread, and the report is the same.
     ///
     /// Identical specimen strings share one search by default. Individual query
     /// failures are recorded without aborting unrelated work unless `fail_fast`
@@ -94,37 +110,48 @@ impl Index {
 
         let (canonical_for, unique_indices) =
             canonical_queries(queries, batch_options.deduplicate_identical_specimens);
-        let execute = || {
-            unique_indices
-                .par_iter()
-                .map(|&query_index| {
-                    let outcome = match self.search(&queries[query_index].specimen, search_options)
-                    {
-                        Ok(results) => QueryOutcome {
-                            results,
-                            error: None,
-                        },
-                        Err(error) => QueryOutcome {
-                            results: Vec::new(),
-                            error: Some(error.to_string()),
-                        },
-                    };
-                    (query_index, outcome)
-                })
-                .collect::<Vec<_>>()
+        let search_one = |query_index: usize| {
+            let outcome = match self.search(&queries[query_index].specimen, search_options) {
+                Ok(results) => QueryOutcome {
+                    results,
+                    error: None,
+                },
+                Err(error) => QueryOutcome {
+                    results: Vec::new(),
+                    error: Some(error.to_string()),
+                },
+            };
+            (query_index, outcome)
         };
-        let unique_outcomes = if batch_options.threads == 0 {
-            execute()
-        } else {
-            ThreadPoolBuilder::new()
-                .num_threads(batch_options.threads)
-                .thread_name(|index| format!("fo-batch-{index}"))
-                .build()
-                .map_err(|error| {
-                    FoError::InvalidConfig(format!("could not build batch thread pool: {error}"))
-                })?
-                .install(execute)
+        #[cfg(feature = "parallel")]
+        let unique_outcomes = {
+            let execute = || {
+                unique_indices
+                    .par_iter()
+                    .map(|&query_index| search_one(query_index))
+                    .collect::<Vec<_>>()
+            };
+            if batch_options.threads == 0 {
+                execute()
+            } else {
+                ThreadPoolBuilder::new()
+                    .num_threads(batch_options.threads)
+                    .thread_name(|index| format!("fo-batch-{index}"))
+                    .build()
+                    .map_err(|error| {
+                        FoError::InvalidConfig(format!(
+                            "could not build batch thread pool: {error}"
+                        ))
+                    })?
+                    .install(execute)
+            }
         };
+        // `validate` has already refused more than one worker here.
+        #[cfg(not(feature = "parallel"))]
+        let unique_outcomes = unique_indices
+            .iter()
+            .map(|&query_index| search_one(query_index))
+            .collect::<Vec<_>>();
 
         let mut outcomes = vec![None::<QueryOutcome>; queries.len()];
         for (query_index, outcome) in unique_outcomes {
@@ -287,7 +314,7 @@ mod tests {
                     ..SearchOptions::default()
                 },
                 BatchSearchOptions {
-                    threads: 2,
+                    threads: if cfg!(feature = "parallel") { 2 } else { 1 },
                     ..BatchSearchOptions::default()
                 },
             )
@@ -346,5 +373,107 @@ mod tests {
             )
             .expect_err("fail fast");
         assert!(error.to_string().contains("bad"));
+    }
+
+    #[test]
+    fn batch_matches_individual_searches_for_every_supported_worker_count() {
+        let index = index();
+        let search_options = SearchOptions {
+            minimum_similarity: 0.10,
+            minimum_matched_tokens: 4,
+            ..SearchOptions::default()
+        };
+        let specimens = [
+            "preserve every raw observation",
+            "winter vegetables and railway timetables",
+            "   ",
+            "preserve every raw observation",
+            "comparing causal models",
+        ];
+        let queries = specimens
+            .iter()
+            .enumerate()
+            .map(|(i, specimen)| BatchQuery {
+                id: format!("q{i}"),
+                specimen: (*specimen).to_owned(),
+            })
+            .collect::<Vec<_>>();
+        let worker_counts: &[usize] = if cfg!(feature = "parallel") {
+            &[0, 1, 3]
+        } else {
+            &[0, 1]
+        };
+        for &threads in worker_counts {
+            for deduplicate_identical_specimens in [true, false] {
+                let report = index
+                    .search_batch(
+                        &queries,
+                        &search_options,
+                        BatchSearchOptions {
+                            threads,
+                            deduplicate_identical_specimens,
+                            ..BatchSearchOptions::default()
+                        },
+                    )
+                    .expect("batch");
+                let direct_failures = queries
+                    .iter()
+                    .filter(|query| index.search(&query.specimen, &search_options).is_err())
+                    .count();
+                assert!(direct_failures >= 1, "the blank specimen must fail");
+                assert_eq!(report.queries, queries.len());
+                assert_eq!(report.failed, direct_failures, "threads={threads}");
+                assert_eq!(report.succeeded, queries.len() - direct_failures);
+                for (query_index, (query, batch)) in queries.iter().zip(&report.results).enumerate()
+                {
+                    assert_eq!(batch.query_index, query_index);
+                    assert_eq!(batch.query_id, query.id);
+                    match index.search(&query.specimen, &search_options) {
+                        Ok(direct) => {
+                            assert!(batch.error.is_none(), "threads={threads} {}", query.id);
+                            assert_eq!(batch.results.len(), direct.len());
+                            for (left, right) in batch.results.iter().zip(&direct) {
+                                assert_eq!(left.path, right.path);
+                                assert_eq!(left.corpus_start, right.corpus_start);
+                                assert_eq!(left.corpus_end, right.corpus_end);
+                                assert!((left.combined_score - right.combined_score).abs() < 1e-6);
+                            }
+                        }
+                        Err(error) => {
+                            assert_eq!(batch.error.as_deref(), Some(error.to_string().as_str()));
+                            assert!(batch.results.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(feature = "parallel"))]
+    #[test]
+    fn more_than_one_worker_needs_the_parallel_feature() {
+        let queries = vec![BatchQuery {
+            id: "only".to_owned(),
+            specimen: "winter vegetables".to_owned(),
+        }];
+        let error = index()
+            .search_batch(
+                &queries,
+                &SearchOptions::default(),
+                BatchSearchOptions {
+                    threads: 2,
+                    ..BatchSearchOptions::default()
+                },
+            )
+            .expect_err("two workers without the parallel feature");
+        assert!(error.to_string().contains("`parallel` feature"), "{error}");
+        assert!(
+            BatchSearchOptions {
+                threads: 1,
+                ..BatchSearchOptions::default()
+            }
+            .validate()
+            .is_ok()
+        );
     }
 }
